@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>多人連線大亂鬥 - 背景圖版</title>
+    <script src="https://cdn.jsdelivr.net/npm/phaser@3.55.2/dist/phaser.min.js"></script>
+    <script src="/socket.io/socket.io.js"></script>
+    
+    <style>
+        body { margin: 0; padding: 0; background-color: #2d2d2d; color: white; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+        canvas { box-shadow: 0 0 20px rgba(0, 0, 0, 0.5); border-radius: 8px; touch-action: none; }
+        
+        /* UI 通用設定 */
+        .ui-panel { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0, 0, 0, 0.9); padding: 40px; border-radius: 15px; text-align: center; z-index: 100; border: 1px solid #444; min-width: 320px; }
+        h2 { margin-top: 0; color: #4CAF50; margin-bottom: 20px; }
+        input[type="text"] { padding: 12px; margin: 10px 0; width: 80%; border: 1px solid #ccc; border-radius: 5px; font-size: 16px; outline: none; }
+        button { padding: 10px 25px; cursor: pointer; background-color: #4CAF50; color: white; border: none; border-radius: 5px; font-size: 16px; margin-top: 10px; }
+        button:hover { background-color: #45a049; }
+        button:disabled { background-color: #666; cursor: not-allowed; }
+
+        /* 等待室列表 */
+        #player-list { list-style: none; padding: 0; text-align: left; color: #ddd; margin: 15px 0; }
+        #player-list li { padding: 5px; border-bottom: 1px solid #444; }
+        #timer-display { font-size: 24px; color: #FFD700; font-weight: bold; margin: 10px 0; }
+
+        /* 其他介面隱藏 */
+        #waiting-room, #quiz-modal, #victory-modal { display: none; }
+
+        /* 遊戲內 HUD */
+        #status-hud { position: absolute; top: 20px; left: 20px; font-size: 18px; pointer-events: none; z-index: 50; background: rgba(0,0,0,0.3); padding: 10px; border-radius: 5px; }
+        .error { color: #d32f2f; display: none; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+    <div id="status-hud">
+        玩家: <span id="player-name-display"></span><br>
+        死亡次數: <span id="death-count">0</span>/6
+    </div>
+
+    <div id="login-screen" class="ui-panel">
+        <h2>連線大廳</h2>
+        <input type="text" id="username" placeholder="輸入暱稱" />
+        <br>
+        <button onclick="joinLobby()">尋找對戰</button>
+    </div>
+
+    <div id="waiting-room" class="ui-panel">
+        <h2>等待玩家中...</h2>
+        <div id="timer-display">等待加入...</div>
+        <ul id="player-list"></ul>
+        <p>滿 5 人或倒數結束即開始</p>
+    </div>
+
+    <div id="quiz-modal" class="ui-panel" style="background: white; color: black;">
+        <h3 style="margin-top:0; color: #d32f2f;">回答問題以復活</h3>
+        <p id="question-text">載入中...</p>
+        <input type="text" id="answer-input" placeholder="輸入答案" />
+        <br>
+        <button onclick="submitAnswer()">送出</button>
+        <p id="quiz-msg" class="error">回答錯誤</p>
+        <p>連續錯誤: <span id="wrong-count">0</span>/5</p>
+    </div>
+
+    <div id="victory-modal" class="ui-panel" style="border-color: #FFD700;">
+        <h2 style="color: #FFD700;">恭喜通關！</h2>
+        <p>最終死亡次數：<span id="final-death-count">0</span></p>
+        <button onclick="location.reload()">回到大廳</button>
+    </div>
+
+    <script>
+        // --- Socket.io 設定 ---
+        const socket = io();
+        let myId = null;
+        let myColor = 0x00ff00; 
+        
+        // --- 遊戲全域變數 ---
+        let game;
+        let player;
+        let otherPlayers = {};
+        let playerNames = {};
+        let cursors;
+        let platforms;
+        let traps;
+        let movingTraps;
+        let finishLine;
+        
+        // 狀態
+        let playerName = "";
+        let consecutiveDeaths = 0;
+        let consecutiveWrongAnswers = 0;
+        let currentQuestionId = null;
+        let isDead = false;
+
+        const WORLD_WIDTH = 12000;
+        const WORLD_HEIGHT = 800;
+
+        // --- Socket 事件監聽 ---
+
+        socket.on('connect', () => { myId = socket.id; });
+
+        socket.on('updatePlayerList', (players) => {
+            const list = document.getElementById('player-list');
+            list.innerHTML = '';
+            players.forEach(p => {
+                const li = document.createElement('li');
+                li.textContent = p.name + (p.id === myId ? " (你)" : "");
+                li.style.color = '#' + p.color.toString(16).padStart(6, '0');
+                list.appendChild(li);
+                if (p.id === myId) myColor = p.color;
+            });
+        });
+
+        socket.on('timerUpdate', (time) => {
+            document.getElementById('timer-display').innerText = `倒數: ${time} 秒`;
+        });
+
+        socket.on('gameStart', (playersData) => {
+            document.getElementById('waiting-room').style.display = 'none';
+            initGame(playersData);
+        });
+
+        socket.on('playerMoved', (pInfo) => {
+            if (otherPlayers[pInfo.id]) {
+                otherPlayers[pInfo.id].setPosition(pInfo.x, pInfo.y);
+                otherPlayers[pInfo.id].setFlipX(pInfo.flipX);
+                if (playerNames[pInfo.id]) {
+                    playerNames[pInfo.id].setPosition(pInfo.x, pInfo.y - 30);
+                }
+            }
+        });
+
+        socket.on('playerDisconnected', (id) => {
+            if (otherPlayers[id]) { otherPlayers[id].destroy(); delete otherPlayers[id]; }
+            if (playerNames[id]) { playerNames[id].destroy(); delete playerNames[id]; }
+        });
+
+        socket.on('gameAlreadyStarted', () => {
+            alert("遊戲已經開始了，請稍後再試！");
+            location.reload();
+        });
+
+        // --- UI 邏輯 ---
+
+        function joinLobby() {
+            const input = document.getElementById('username');
+            if (!input.value) return alert("請輸入名稱！");
+            playerName = input.value;
+            
+            document.getElementById('player-name-display').innerText = playerName;
+            document.getElementById('login-screen').style.display = 'none';
+            document.getElementById('waiting-room').style.display = 'block';
+
+            socket.emit('joinGame', playerName);
+        }
+
+        // --- Phaser 遊戲邏輯 ---
+
+        function initGame(initialPlayers) {
+            const config = {
+                type: Phaser.AUTO,
+                width: 800,
+                height: 600,
+                parent: document.body,
+                backgroundColor: '#000000', 
+                input: { activePointers: 3 },
+                physics: {
+                    default: 'arcade',
+                    arcade: {
+                        gravity: { y: 1000 },
+                        debug: false
+                    }
+                },
+                scene: {
+                    preload: preload,
+                    create: function() { create(this, initialPlayers); },
+                    update: update
+                }
+            };
+            game = new Phaser.Game(config);
+        }
+
+        function preload() {
+            // --- 載入背景圖 ---
+            // 請確保你的 public 資料夾內有名為 'bg.png' 的圖片
+            this.load.image('bgImage', 'bg.png'); 
+
+            let graphics = this.make.graphics({ x: 0, y: 0, add: false });
+            
+            // 地板
+            graphics.fillStyle(0x666666);
+            graphics.fillRect(0, 0, 400, 32);
+            graphics.generateTexture('ground', 400, 32);
+            
+            // 玩家材質
+            graphics.clear();
+            graphics.fillStyle(0xffffff); 
+            graphics.fillRect(0, 0, 32, 32);
+            graphics.generateTexture('playerBase', 32, 32);
+
+            // 陷阱
+            graphics.clear();
+            graphics.fillStyle(0xff0000); 
+            graphics.beginPath();
+            graphics.moveTo(0, 32);
+            graphics.lineTo(16, 0);
+            graphics.lineTo(32, 32);
+            graphics.closePath();
+            graphics.fillPath();
+            graphics.generateTexture('trap', 32, 32);
+
+            // 移動怪
+            graphics.clear();
+            graphics.fillStyle(0x9900ff); 
+            graphics.fillCircle(16, 16, 16);
+            graphics.generateTexture('movingTrap', 32, 32);
+
+            // 終點
+            graphics.clear();
+            graphics.fillStyle(0xffff00); 
+            graphics.fillRect(0, 0, 50, 600);
+            graphics.generateTexture('finish', 50, 600);
+        }
+
+        function create(scene, initialPlayers) {
+            // --- 1. 建立背景圖 (必須最先建立，才不會擋住角色) ---
+            // 400, 300 是畫面中心點
+            let bg = scene.add.image(400, 300, 'bgImage');
+            
+            // 設定背景圖不跟隨攝影機移動 (固定在視窗上)
+            bg.setScrollFactor(0);
+            
+            // 強制調整圖片大小以填滿 800x600 的畫面
+            bg.displayWidth = 800;
+            bg.displayHeight = 600;
+            
+            // 設定層級到最底部
+            bg.setDepth(-100);
+
+            // --- 2. 建立世界與物件 ---
+            scene.physics.world.setBounds(0, 0, WORLD_WIDTH, WORLD_HEIGHT);
+            
+            platforms = scene.physics.add.staticGroup();
+            traps = scene.physics.add.staticGroup();
+            movingTraps = scene.physics.add.group({ allowGravity: false, immovable: true });
+
+            createFixedLevel(scene);
+
+            // 建立「自己」
+            player = scene.physics.add.sprite(100, 450, 'playerBase');
+            player.setTint(myColor);
+            player.setCollideWorldBounds(false);
+            
+            // 名字標籤
+            let myNameText = scene.add.text(100, 420, playerName, { fontSize: '14px', fill: '#fff', align: 'center' });
+            myNameText.setOrigin(0.5);
+            playerNames['me'] = myNameText;
+
+            scene.cameras.main.setBounds(0, 0, WORLD_WIDTH, 600);
+            scene.cameras.main.startFollow(player, true, 0.08, 0.08);
+
+            finishLine = scene.physics.add.staticImage(WORLD_WIDTH - 100, 300, 'finish');
+
+            scene.physics.add.collider(player, platforms);
+            scene.physics.add.collider(movingTraps, platforms);
+            scene.physics.add.overlap(player, traps, hitTrap, null, scene);
+            scene.physics.add.overlap(player, movingTraps, hitTrap, null, scene);
+            scene.physics.add.overlap(player, finishLine, reachGoal, null, scene);
+
+            cursors = scene.input.keyboard.createCursorKeys();
+
+            // 建立「其他玩家」
+            initialPlayers.forEach(p => {
+                if (p.id !== myId) {
+                    addOtherPlayer(scene, p);
+                }
+            });
+        }
+
+        function addOtherPlayer(scene, pInfo) {
+            const other = scene.add.sprite(pInfo.x, pInfo.y, 'playerBase');
+            other.setTint(pInfo.color);
+            otherPlayers[pInfo.id] = other;
+
+            const txt = scene.add.text(pInfo.x, pInfo.y - 30, pInfo.name, { 
+                fontSize: '14px', 
+                fill: '#' + pInfo.color.toString(16).padStart(6, '0'),
+                stroke: '#000',
+                strokeThickness: 2
+            });
+            txt.setOrigin(0.5);
+            playerNames[pInfo.id] = txt;
+        }
+
+        function update() {
+            if (!player) return;
+
+            if (playerNames['me']) {
+                playerNames['me'].setPosition(player.x, player.y - 30);
+            }
+
+            if (isDead) {
+                player.setVelocityX(0);
+                player.body.allowGravity = false;
+                player.setVelocityY(0);
+                return; 
+            }
+            player.body.allowGravity = true;
+
+            if (player.y > 700) {
+                hitTrap(player, null);
+                return;
+            }
+
+            let moveLeft = false;
+            let moveRight = false;
+            let doJump = false;
+
+            if (cursors.left.isDown) moveLeft = true;
+            if (cursors.right.isDown) moveRight = true;
+            if (cursors.up.isDown) doJump = true;
+
+            if (this.input.pointer1.isDown) checkTouch(this.input.pointer1);
+            if (this.input.pointer2.isDown) checkTouch(this.input.pointer2);
+
+            function checkTouch(pointer) {
+                if (pointer.y > 450) doJump = true;
+                else {
+                    if (pointer.x < 400) moveLeft = true;
+                    else moveRight = true;
+                }
+            }
+
+            if (moveLeft) { 
+                player.setVelocityX(-260); 
+                player.flipX = true; 
+            } else if (moveRight) { 
+                player.setVelocityX(260); 
+                player.flipX = false; 
+            } else { 
+                player.setVelocityX(0); 
+            }
+
+            if (doJump && player.body.touching.down) { 
+                player.setVelocityY(-640); 
+            }
+
+            if (player.body.velocity.x !== 0 || player.body.velocity.y !== 0) {
+                socket.emit('playerMovement', {
+                    x: player.x,
+                    y: player.y,
+                    flipX: player.flipX
+                });
+            }
+        }
+
+        function createFixedLevel(scene) {
+            const holes = [[1500, 1800], [3200, 3600], [5500, 6000], [7500, 7800], [9200, 9600], [11000, 11400]];
+            for (let x = 0; x < WORLD_WIDTH; x += 400) {
+                let isHole = false;
+                for (let h of holes) { if (x >= h[0] && x < h[1]) { isHole = true; break; } }
+                if (!isHole) platforms.create(x + 200, 584, 'ground');
+            }
+            const platCoords = [[1650, 450], [3300, 400], [3500, 300], [5600, 450], [5800, 350], [7650, 400], [8500, 300], [8900, 300], [9400, 400], [11200, 400]];
+            platCoords.forEach(pos => platforms.create(pos[0], pos[1], 'ground'));
+
+            traps.create(600, 550, 'trap');
+            traps.create(900, 550, 'trap');
+            for(let i=0; i<5; i++) traps.create(2200 + i*100, 550, 'trap');
+            for(let i=0; i<10; i++) traps.create(4000 + i*80, 550, 'trap');
+            traps.create(5600, 418, 'trap'); 
+            for(let i=0; i<15; i++) traps.create(8000 + i*50, 550, 'trap');
+            for(let i=0; i<5; i++) traps.create(10000 + i*200, 550, 'trap');
+
+            createMovingTrap(scene, 1200, 550, 200, 2000);
+            createMovingTrap(scene, 2800, 550, 300, 1000);
+            createMovingTrap(scene, 3400, 250, 200, 1500);
+            createMovingTrap(scene, 5000, 500, 400, 2000);
+            createMovingTrap(scene, 6500, 550, 300, 1200);
+            createMovingTrap(scene, 7200, 400, 0, 1000);
+            createMovingTrap(scene, 8700, 250, 200, 800);
+            createMovingTrap(scene, 9800, 550, 500, 1500);
+            createMovingTrap(scene, 10500, 450, 300, 1000);
+        }
+
+        function createMovingTrap(scene, x, y, distance, duration) {
+            const trap = movingTraps.create(x, y, 'movingTrap');
+            scene.tweens.add({ targets: trap, x: x + distance, duration: duration, ease: 'Sine.easeInOut', yoyo: true, repeat: -1 });
+        }
+
+        // --- 互動邏輯 ---
+
+        function hitTrap(player, trap) {
+            if (isDead) return;
+            isDead = true;
+            player.setTint(0xff0000); 
+            consecutiveDeaths++;
+            document.getElementById('death-count').innerText = consecutiveDeaths;
+
+            if (consecutiveDeaths >= 6) {
+                alert(`挑戰失敗，請重新來過。`);
+                location.reload();
+            } else {
+                triggerQuiz();
+            }
+        }
+
+        function triggerQuiz() {
+            game.scene.scenes[0].physics.pause();
+            fetch('/api/question')
+                .then(res => {
+                    if (!res.ok) throw new Error("Server Error");
+                    return res.json();
+                })
+                .then(data => {
+                    currentQuestionId = data.id;
+                    document.getElementById('question-text').innerText = data.question;
+                    document.getElementById('quiz-modal').style.display = 'block';
+                    document.getElementById('quiz-msg').style.display = 'none';
+                    document.getElementById('answer-input').value = '';
+                    document.getElementById('answer-input').focus();
+                })
+                .catch(err => {
+                    console.error("無法取得題目:", err);
+                    alert("題目載入失敗，將解除暫停。");
+                    isDead = false;
+                    player.clearTint();
+                    game.scene.scenes[0].physics.resume();
+                });
+        }
+
+        function submitAnswer() {
+            const answer = document.getElementById('answer-input').value;
+            fetch('/api/check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: currentQuestionId, answer: answer })
+            })
+            .then(res => res.json())
+            .then(data => {
+                if (data.correct) {
+                    playerRevive();
+                } else {
+                    consecutiveWrongAnswers++;
+                    document.getElementById('wrong-count').innerText = consecutiveWrongAnswers;
+                    if (consecutiveWrongAnswers >= 5) {
+                        alert("連續答錯 5 次！重新開始。");
+                        location.reload();
+                    } else {
+                        document.getElementById('quiz-msg').style.display = 'block';
+                        triggerQuiz(); 
+                    }
+                }
+            });
+        }
+
+        function playerRevive() {
+            alert("復活！");
+            isDead = false;
+            player.setTint(myColor); 
+            consecutiveWrongAnswers = 0;
+            document.getElementById('wrong-count').innerText = 0;
+            
+            let newX = Math.max(100, player.x - 200);
+            player.setPosition(newX, 300); 
+            player.setVelocity(0, 0);
+
+            document.getElementById('quiz-modal').style.display = 'none';
+            game.scene.scenes[0].physics.resume();
+        }
+
+        function reachGoal() {
+            game.scene.pause('default');
+            document.getElementById('final-death-count').innerText = consecutiveDeaths;
+            document.getElementById('victory-modal').style.display = 'block';
+        }
+    </script>
+</body>
+</html>
